@@ -391,3 +391,156 @@ test('emits range semantic tokens per line for custom-delimited multiline fields
     [62, 7, 11, 'anyacsvColumn3']
   ]);
 });
+
+function createLintFixture(text, { languageId = 'csv', fsPath = '/tmp/lint.csv' } = {}) {
+  const lineStarts = [0];
+  for (let index = 0; index < text.length; index += 1) if (text[index] === '\n') lineStarts.push(index + 1);
+  const uri = { scheme: 'file', fsPath, path: fsPath, toString: () => `file://${fsPath}` };
+  const document = {
+    uri,
+    languageId,
+    version: 1,
+    getText: () => text,
+    positionAt: offset => {
+      let line = lineStarts.length - 1;
+      while (line > 0 && lineStarts[line] > offset) line -= 1;
+      return { line, character: offset - lineStarts[line] };
+    }
+  };
+  const published = new Map();
+  const workspaceValues = new Map();
+  const globalValues = new Map();
+  const context = {
+    diagnostics: { set: (key, value) => published.set(key.toString(), value), delete: key => published.delete(key.toString()), get: key => published.get(key.toString()) },
+    statusBar: { hide() {}, show() {} },
+    semanticTokensChangeEmitter: { fire() {} },
+    decorations: [],
+    parseCache: new Map(),
+    pendingEdits: new Map(),
+    lintCounts: new Map(),
+    enabledDocuments: new Set(),
+    previewDelimiterVersion: 0,
+    workspaceState: { get: key => workspaceValues.get(key), update: async (key, value) => { if (value === undefined) workspaceValues.delete(key); else workspaceValues.set(key, value); } }
+  };
+  const host = { globalState: { update: async (key, value) => globalValues.set(key, value) } };
+  return { document, context, host, published, workspaceValues, globalValues };
+}
+
+function withVscode(overrides, run) {
+  const saved = {};
+  for (const key of Object.keys(overrides)) { saved[key] = vscodeMock[key]; vscodeMock[key] = overrides[key]; }
+  const restore = () => { for (const key of Object.keys(overrides)) vscodeMock[key] = saved[key]; };
+  let result;
+  try { result = run(); } catch (error) { restore(); throw error; }
+  if (result && typeof result.then === 'function') return result.finally(restore);
+  restore();
+  return result;
+}
+
+const diagnosticMocks = {
+  Diagnostic: class Diagnostic { constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity; } },
+  DiagnosticSeverity: { Error: 0, Warning: 1 }
+};
+
+test('caps lint diagnostics at 1,000 per file but keeps the full counts', () => {
+  const rows = ['a,b,c'];
+  for (let index = 0; index < 2500; index += 1) rows.push(`${index},x`);
+  rows.splice(5, 0, 'bad"quote,b,c', 'x,y"z,c', 'q,w,e"');
+  const { document, context, published } = createLintFixture(rows.join('\n'));
+  withVscode(diagnosticMocks, () => extension.lintDocument(document, parseDelimited(document.getText(), ',', '"'), context));
+  const shown = published.get(document.uri.toString());
+  assert.equal(shown.length, extension.MAX_LINT_DIAGNOSTICS);
+  assert.deepEqual(shown.slice(0, 3).map(item => item.severity), [0, 0, 0], 'quote errors come first');
+  assert.deepEqual(context.lintCounts.get(document.uri.toString()), { errors: 3, warnings: 2500 });
+});
+
+test('lists every lint issue when there are fewer than the cap, as before', () => {
+  const { document, context, published } = createLintFixture('a,b,c\n1,2\n3,4,5\n6\n');
+  withVscode(diagnosticMocks, () => extension.lintDocument(document, parseDelimited(document.getText(), ',', '"'), context));
+  assert.deepEqual(published.get(document.uri.toString()).map(item => item.message), ['Expected 3 columns but found 2.', 'Expected 3 columns but found 1.']);
+  assert.deepEqual(context.lintCounts.get(document.uri.toString()), { errors: 0, warnings: 2 });
+});
+
+test('lists one Problems entry per row, summarizing other issues on that row', () => {
+  const { document, context, published } = createLintFixture('a,b,c\n"x"y"z,1\n1,2\n');
+  withVscode(diagnosticMocks, () => extension.lintDocument(document, parseDelimited(document.getText(), ',', '"'), context));
+  const shown = published.get(document.uri.toString());
+  assert.equal(shown.length, 2, 'row 2 has several issues but one entry');
+  assert.equal(shown[0].severity, 0);
+  assert.match(shown[0].message, / more issues? on this row\.$/);
+  assert.equal(shown[1].message, 'Expected 3 columns but found 2.');
+  assert.equal(shown[0].range.start.line, 1);
+  assert.equal(shown[1].range.start.line, 2);
+  assert.deepEqual(context.lintCounts.get(document.uri.toString()), { errors: 2, warnings: 2 });
+});
+
+test('remembers up to 1,000 enabled files, keeping the most recently used', async () => {
+  const { context, host, globalValues } = createLintFixture('');
+  for (let index = 0; index < extension.MAX_REMEMBERED_DOCUMENTS; index += 1) context.enabledDocuments.add(`file:///f${index}.txt`);
+  await extension.rememberEnabledDocument('file:///f0.txt', context, host);
+  await extension.rememberEnabledDocument('file:///new.txt', context, host);
+  const saved = globalValues.get('enabledDocuments');
+  assert.equal(saved.length, extension.MAX_REMEMBERED_DOCUMENTS);
+  assert.equal(saved.includes('file:///f1.txt'), false, 'the least recently enabled file is dropped');
+  assert.deepEqual(saved.slice(-2), ['file:///f0.txt', 'file:///new.txt']);
+});
+
+test('Disable for Current File clears the saved state and says when a file stays delimited', async () => {
+  const messages = [];
+  const windowMock = { activeTextEditor: undefined, visibleTextEditors: [], showInformationMessage: message => messages.push(message) };
+  await withVscode({ ...diagnosticMocks, window: windowMock, commands: { executeCommand() {} } }, async () => {
+    const plain = createLintFixture('just some notes\nmore notes\n', { languageId: 'plaintext', fsPath: '/tmp/notes.log' });
+    const uri = plain.document.uri.toString();
+    plain.context.enabledDocuments.add(uri);
+    plain.context.enabledDocuments.add('file:///other.log');
+    await plain.context.workspaceState.update(`delimiter:${uri}`, ';');
+    plain.published.set(uri, ['old issue']);
+    await extension.disableDocument(plain.document, plain.context, plain.host);
+    assert.equal(plain.context.enabledDocuments.has(uri), false);
+    assert.deepEqual(plain.globalValues.get('enabledDocuments'), ['file:///other.log']);
+    assert.equal(plain.workspaceValues.has(`delimiter:${uri}`), false);
+    assert.equal(plain.published.has(uri), false, 'its lint issues are removed');
+    assert.equal(messages.pop(), 'AnyaCSV disabled for notes.log.');
+
+    const csv = createLintFixture('a,b\n1,2\n', { languageId: 'csv', fsPath: '/tmp/data.csv' });
+    csv.context.enabledDocuments.add(csv.document.uri.toString());
+    await extension.disableDocument(csv.document, csv.context, csv.host);
+    assert.match(messages.pop(), /still treated as delimited because its language mode is csv/);
+
+    const detected = createLintFixture('a;b;c\n1;2;3\n4;5;6\n', { languageId: 'plaintext', fsPath: '/tmp/export.log' });
+    detected.context.enabledDocuments.add(detected.document.uri.toString());
+    await extension.disableDocument(detected.document, detected.context, detected.host);
+    assert.match(messages.pop(), /still treated as delimited because its content looks delimited \(anyacsv\.autoDetect\)/);
+  });
+});
+
+test('re-parses only the edited rows and matches a full parse', () => {
+  let text = 'id,name\n1,"multi\nline"\n2,b\n3,c\n4,d\n';
+  const document = { uri: { toString: () => 'file:///tmp/edit.csv', fsPath: '/tmp/edit.csv' }, languageId: 'csv', version: 1, getText: () => text };
+  const context = { parseCache: new Map(), pendingEdits: new Map(), enabledDocuments: new Set(), workspaceState: { get: () => undefined } };
+  const edit = (start, length, insert) => {
+    text = text.slice(0, start) + insert + text.slice(start + length);
+    document.version += 1;
+    extension.recordDocumentEdit(context, { document, contentChanges: [{ rangeOffset: start, rangeLength: length, text: insert }] });
+  };
+  const first = extension.getParsed(document, context);
+  const firstRow = first.rows[0];
+  const lastRow = first.rows[first.rows.length - 1];
+
+  edit(text.indexOf('2,b') + 2, 1, 'bee');
+  edit(text.indexOf('3,c'), 0, '2.5,"new\nrow"\n');
+  const updated = extension.getParsed(document, context);
+  const full = parseDelimited(text, ',', '"');
+  assert.deepEqual(updated.rows, full.rows);
+  assert.deepEqual(updated.errors, full.errors);
+  assert.equal(updated.rows[0], firstRow, 'rows before the edit are reused');
+  assert.equal(updated.rows[updated.rows.length - 1], lastRow, 'rows after the edit are reused with shifted offsets');
+  assert.equal(updated.rows[updated.rows.length - 1].start, text.indexOf('4,d'));
+
+  edit(text.indexOf('4,d'), 0, '"');
+  edit(0, 0, 'x');
+  document.version += 5; // A change that was not recorded: fall back to a full parse.
+  const fallback = extension.getParsed(document, context);
+  assert.deepEqual(fallback.rows, parseDelimited(text, ',', '"').rows);
+  assert.notEqual(fallback.rows[0], firstRow);
+});

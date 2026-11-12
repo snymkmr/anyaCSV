@@ -3,7 +3,7 @@
   "displayName": "AnyaCSV",
   "icon": "assets/CSV-icon-256.png",
   "description": "Detect, preview, and lint CSV and other delimited files.",
-  "version": "0.2.10",
+  "version": "0.3.0",
   "publisher": "Sanyam",
   "repository": {
     "type": "git",
@@ -140,6 +140,10 @@
       {
         "command": "anyacsv.enableForCurrentFile",
         "title": "AnyaCSV: Enable for Current File"
+      },
+      {
+        "command": "anyacsv.disableForCurrentFile",
+        "title": "AnyaCSV: Disable for Current File"
       },
       {
         "command": "anyacsv.setDelimiter",

@@ -11,7 +11,7 @@ AnyaCSV brings delimiter-aware editing to VS Code for CSV and other delimited te
 - Colors the five fixed-delimiter modes with native TextMate grammars and cycles through ten theme-aware column colors. Dynamic CSV uses range semantic tokens and handles multiline quoted fields.
 - Recolors with the active VS Code theme. Fixed-mode grammar coloring is viewport-first and incremental, including when you scroll.
 - Hover over a value to see its column number, header name when available, row, and separator.
-- Lints malformed quoting and rows with a different number of columns. Click the **CSV** status item at the bottom to review issues.
+- Lints malformed quoting and rows with a different number of columns. Click the **CSV** status item at the bottom to review issues. The Problems panel lists one problem per row, up to 1,000 rows per file, and notes how many other issues each row has; the status item shows the full counts.
 - Open **AnyaCSV: Preview as Table** from the Command Palette or editor title bar, or right-click a supported delimited file and choose **Preview as Table**. To preview a `.txt` file, first select an AnyaCSV language mode in VS Code's language selector. The preview opens a side-by-side table with global and per-column filters, adjustable page size, row numbers, and pop-out. Use the exact-filter icon beside **Export** to switch between substring and exact-value matching. The green **Export** button saves all rows matching the current filters as a real Excel workbook (`.xlsx`); it exports the full filtered result, not only the visible page. Values are stored as text so Excel keeps identifiers, dates, and formula-like strings as shown, and the source file is unchanged. The preview refreshes when the source file or AnyaCSV settings change.
 
   Refresh reuses the delimiter that was working for the preview session. If the source no longer looks delimited, AnyaCSV keeps the last good table visible and shows a warning with a **Retry / re-detect delimiter** action.
@@ -45,6 +45,7 @@ The fixed-mode grammars color a multiline quoted field's continuation lines as n
 ## Commands
 
 - **AnyaCSV: Enable for Current File**
+- **AnyaCSV: Disable for Current File**: clears what Enable for Current File and the delimiter commands saved for the file. AnyaCSV remembers up to 1,000 enabled files, dropping the least recently enabled.
 - **AnyaCSV: Set Delimiter**
 - **AnyaCSV: Set Separator from Selection**
 - **AnyaCSV: Auto Detect Delimiter**
@@ -69,4 +70,4 @@ Example setting for separators such as `::` and `^`:
 
 ## Privacy
 
-See the [Privacy Policy](https://sanyam.dev/privacy) for privacy information about my projects.
+See the [Privacy Policy](https://privacy.sanyam.dev) for privacy information about my projects.

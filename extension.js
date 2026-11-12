@@ -67,12 +67,17 @@ function isCsvDocument(document, context) {
     && getParsed(document, context).autoDetected;
 }
 
-function parseDelimited(text, delimiter, quoteCharacter) {
+// `options.start` begins parsing at that offset, which must be the start of a row.
+// `options.stopAt(offset)` is asked at each new row start; returning true stops parsing
+// there and reports it as `stoppedAt` (used to re-parse only the edited part of a document).
+function parseDelimited(text, delimiter, quoteCharacter, options = {}) {
   const rows = [];
   const errors = [];
   const row = [];
-  let fieldStart = 0;
-  let rowStart = 0;
+  const start = options.start || 0;
+  const stopAt = options.stopAt;
+  let fieldStart = start;
+  let rowStart = start;
   let value = '';
   let inQuotes = false;
   let afterQuote = false;
@@ -94,7 +99,7 @@ function parseDelimited(text, delimiter, quoteCharacter) {
     rows.push({ start: rowStart, end, cells: row.splice(0), blank: whitespaceMode ? rawRow.trim().length === 0 : rawRow.length === 0 });
   }
 
-  for (let i = 0; i < text.length;) {
+  for (let i = start; i < text.length;) {
     const character = text[i];
 
     if (i === 0 && character === '\uFEFF') {
@@ -149,6 +154,7 @@ function parseDelimited(text, delimiter, quoteCharacter) {
       fieldStart = i;
       rowStart = i;
       whitespacePending = false;
+      if (stopAt && stopAt(i)) return { rows, errors, stoppedAt: i };
       continue;
     }
 
@@ -544,6 +550,107 @@ async function buildLargeCsvTablePreview(uri, context, languageId, onProgress, o
   };
 }
 
+// Re-parses only the edited part of a document. `previous` is the parse of the old text;
+// `edit` says that old text [start, oldEnd) became new text [start, newEnd). Parsing restarts
+// one row before the edit and stops at the first row start, past the edit, where an old row
+// also started at the same (shifted) offset: from there on the text is identical and a row
+// start always has the same parser state, so the old rows are reused with shifted offsets.
+// The result is identical to parseDelimited(text, ...) on the whole new text.
+function reparseDelimited(text, previous, edit, delimiter, quoteCharacter) {
+  const oldRows = previous.rows;
+  const delta = edit.newEnd - edit.oldEnd;
+  let low = 0;
+  let high = oldRows.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (oldRows[middle].start <= edit.start) low = middle + 1;
+    else high = middle;
+  }
+  // Start one row early: an edit at a row start can join a previous "\r" with a new "\n".
+  const firstRow = Math.max(0, low - 2);
+  const parseFrom = firstRow === 0 ? 0 : oldRows[firstRow].start;
+  let resumeRow = -1;
+  const stopAt = offset => {
+    // Never resume at the end of the text: whether an empty last row exists there depends on
+    // how the whole text ends, not only on the text after it.
+    if (offset < edit.newEnd || offset >= text.length || offset - delta <= 0) return false;
+    const target = offset - delta;
+    let left = firstRow;
+    let right = oldRows.length - 1;
+    while (left <= right) {
+      const middle = (left + right) >> 1;
+      const rowStart = oldRows[middle].start;
+      if (rowStart === target) {
+        resumeRow = middle;
+        return true;
+      }
+      if (rowStart < target) left = middle + 1;
+      else right = middle - 1;
+    }
+    return false;
+  };
+  const parsed = parseDelimited(text, delimiter, quoteCharacter, { start: parseFrom, stopAt });
+  if (parsed.stoppedAt === undefined) {
+    return {
+      rows: oldRows.slice(0, firstRow).concat(parsed.rows),
+      errors: previous.errors.filter(error => error.start < parseFrom).concat(parsed.errors)
+    };
+  }
+  const resumeOffset = oldRows[resumeRow].start;
+  const tail = oldRows.slice(resumeRow);
+  if (delta !== 0) {
+    for (const row of tail) {
+      row.start += delta;
+      row.end += delta;
+      for (const cell of row.cells) {
+        cell.start += delta;
+        cell.end += delta;
+      }
+    }
+  }
+  const tailErrors = previous.errors
+    .filter(error => error.start >= resumeOffset)
+    .map(error => ({ ...error, start: error.start + delta, end: error.end + delta }));
+  return {
+    rows: oldRows.slice(0, firstRow).concat(parsed.rows, tail),
+    errors: previous.errors.filter(error => error.start < parseFrom).concat(parsed.errors, tailErrors)
+  };
+}
+
+// Records an edit so the next parse can be incremental. Edits are merged into one range:
+// old text [start, oldEnd) of the cached parse became [start, newEnd) in the current text.
+function recordDocumentEdit(context, event) {
+  const uri = event.document.uri.toString();
+  const cached = context.parseCache.get(uri);
+  if (!cached || event.document.version <= cached.version) return;
+  let pending = context.pendingEdits.get(uri);
+  if (pending && pending.baseVersion !== cached.version) pending = undefined;
+  if (!pending) {
+    pending = { baseVersion: cached.version, version: cached.version, valid: true };
+    context.pendingEdits.set(uri, pending);
+  }
+  pending.version = event.document.version;
+  if (!pending.valid) return;
+  if (event.contentChanges.length !== 1) {
+    pending.valid = false;
+    return;
+  }
+  const change = event.contentChanges[0];
+  const start = change.rangeOffset;
+  const end = change.rangeOffset + change.rangeLength;
+  const inserted = change.text.length;
+  if (pending.start === undefined) {
+    pending.start = start;
+    pending.oldEnd = end;
+    pending.newEnd = start + inserted;
+    return;
+  }
+  const currentEnd = Math.max(pending.newEnd, end);
+  pending.oldEnd += currentEnd - pending.newEnd;
+  pending.start = Math.min(pending.start, start);
+  pending.newEnd = currentEnd + inserted - change.rangeLength;
+}
+
 function getParsed(document, context, options = {}) {
   const config = vscode.workspace.getConfiguration('anyacsv', document.uri);
   const quoteCharacter = config.get('quoteCharacter', '"');
@@ -567,9 +674,10 @@ function getParsed(document, context, options = {}) {
     && cached.additionalSeparatorsKey === JSON.stringify(additionalSeparators)) {
     return cached;
   }
+  const text = document.getText();
   const autoDetectedDelimiter = !options.delimiter && requested === 'auto' && autoDetect
     ? detectDelimiter(
-      document.getText(),
+      text,
       quoteCharacter,
       sampleRows,
       document.languageId === 'plaintext' && !context.enabledDocuments.has(document.uri.toString()) ? 3 : 2,
@@ -577,7 +685,25 @@ function getParsed(document, context, options = {}) {
     )
     : undefined;
   const delimiter = options.delimiter || (requested && requested !== 'auto' ? requested : (autoDetectedDelimiter || ','));
-  const parsed = parseDelimited(document.getText(), delimiter, quoteCharacter);
+  const autoDetected = options.delimiter ? Boolean(options.autoDetected) : Boolean(autoDetectedDelimiter);
+  const pending = context.pendingEdits?.get(document.uri.toString());
+  context.pendingEdits?.delete(document.uri.toString());
+  const canReparse = cached
+    && pending?.valid
+    && pending.start !== undefined
+    && pending.baseVersion === cached.version
+    && pending.version === document.version
+    && cached.delimiter === delimiter
+    && cached.autoDetected === autoDetected
+    && cached.delimiterOverride === options.delimiter
+    && cached.quoteCharacter === quoteCharacter
+    && cached.requested === requested
+    && cached.autoDetect === autoDetect
+    && cached.sampleRows === sampleRows
+    && cached.additionalSeparatorsKey === JSON.stringify(additionalSeparators);
+  const parsed = canReparse
+    ? reparseDelimited(text, cached, pending, delimiter, quoteCharacter)
+    : parseDelimited(text, delimiter, quoteCharacter);
   const result = {
     version: document.version,
     delimiter,
@@ -587,8 +713,9 @@ function getParsed(document, context, options = {}) {
     autoDetect,
     sampleRows,
     additionalSeparatorsKey: JSON.stringify(additionalSeparators),
-    autoDetected: options.delimiter ? Boolean(options.autoDetected) : Boolean(autoDetectedDelimiter),
-    ...parsed
+    autoDetected,
+    rows: parsed.rows,
+    errors: parsed.errors
   };
   context.parseCache.set(document.uri.toString(), result);
   return result;
@@ -692,20 +819,62 @@ function findLineOffsetIndex(lineOffsets, offset) {
   return Math.min(low, lineOffsets.length - 1);
 }
 
+// The Problems panel gets at most this many AnyaCSV issues per file; the status bar still
+// reports the full counts. A badly broken file could otherwise produce one per row.
+const MAX_LINT_DIAGNOSTICS = 1000;
+
+// Index of the row that contains `offset`. `rows` is sorted by start offset.
+function rowIndexAt(rows, offset) {
+  let low = 0;
+  let high = rows.length - 1;
+  let found = 0;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (rows[middle].start <= offset) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return found;
+}
+
 function lintDocument(document, parsed, context) {
   const config = vscode.workspace.getConfiguration('anyacsv', document.uri);
   const headerRow = config.get('headerRow', 1);
   const ignoreEmptyLines = config.get('ignoreEmptyLines', true);
-  const diagnostics = parsed.errors.map(error => {
-    const diagnostic = new vscode.Diagnostic(
-      new vscode.Range(document.positionAt(error.start), document.positionAt(error.end)),
-      error.message,
-      vscode.DiagnosticSeverity.Error
-    );
-    diagnostic.source = 'AnyaCSV';
-    diagnostic.code = 'csv-quoting';
-    return diagnostic;
-  });
+  const errorCount = parsed.errors.length;
+  let warningCount = 0;
+
+  // The Problems panel shows one entry per row. The first issue found on a row is kept
+  // (quoting problems are added before column-count problems), and the others are
+  // summarized in its message. The status bar still counts every issue.
+  const problemsByRow = new Map();
+  const quotingRows = new Set();
+  const addProblem = (rowIndex, build) => {
+    const existing = problemsByRow.get(rowIndex);
+    if (existing) {
+      existing.extra += 1;
+      return;
+    }
+    problemsByRow.set(rowIndex, { build, extra: 0 });
+  };
+
+  for (const error of parsed.errors) {
+    const rowIndex = rowIndexAt(parsed.rows, error.start);
+    quotingRows.add(rowIndex);
+    addProblem(rowIndex, () => {
+      const diagnostic = new vscode.Diagnostic(
+        new vscode.Range(document.positionAt(error.start), document.positionAt(error.end)),
+        error.message,
+        vscode.DiagnosticSeverity.Error
+      );
+      diagnostic.source = 'AnyaCSV';
+      diagnostic.code = 'csv-quoting';
+      return diagnostic;
+    });
+  }
 
   const dataRows = parsed.rows.filter(row => !(ignoreEmptyLines && row.blank));
   const header = headerRow > 0 ? parsed.rows[headerRow - 1] : undefined;
@@ -713,24 +882,39 @@ function lintDocument(document, parsed, context) {
     ? header.cells.length
     : dataRows[0]?.cells.length;
   if (baseline !== undefined) {
-    for (const row of parsed.rows) {
-      if (ignoreEmptyLines && row.blank) continue;
-      if (header && row === header) continue;
-      if (row.cells.length === baseline) continue;
-      const position = document.positionAt(row.start);
-      const rowEnd = document.positionAt(row.end);
-      const diagnostic = new vscode.Diagnostic(
-        new vscode.Range(position, rowEnd),
-        `Expected ${baseline} columns but found ${row.cells.length}.`,
-        vscode.DiagnosticSeverity.Warning
-      );
-      diagnostic.source = 'AnyaCSV';
-      diagnostic.code = 'csv-column-count';
-      diagnostics.push(diagnostic);
-    }
+    parsed.rows.forEach((row, rowIndex) => {
+      if (ignoreEmptyLines && row.blank) return;
+      if (header && row === header) return;
+      if (row.cells.length === baseline) return;
+      warningCount += 1;
+      addProblem(rowIndex, () => {
+        const diagnostic = new vscode.Diagnostic(
+          new vscode.Range(document.positionAt(row.start), document.positionAt(row.end)),
+          `Expected ${baseline} columns but found ${row.cells.length}.`,
+          vscode.DiagnosticSeverity.Warning
+        );
+        diagnostic.source = 'AnyaCSV';
+        diagnostic.code = 'csv-column-count';
+        return diagnostic;
+      });
+    });
   }
 
+  // Quoting problems keep priority over column-count problems when the cap applies.
+  const diagnostics = [...problemsByRow.keys()]
+    .sort((a, b) => (quotingRows.has(a) === quotingRows.has(b) ? a - b : quotingRows.has(a) ? -1 : 1))
+    .slice(0, MAX_LINT_DIAGNOSTICS)
+    .map(rowIndex => {
+      const { build, extra } = problemsByRow.get(rowIndex);
+      const diagnostic = build();
+      if (extra > 0) {
+        diagnostic.message = `${diagnostic.message} ${extra.toLocaleString()} more ${extra === 1 ? 'issue' : 'issues'} on this row.`;
+      }
+      return diagnostic;
+    });
+
   context.diagnostics.set(document.uri, diagnostics);
+  context.lintCounts?.set(document.uri.toString(), { errors: errorCount, warnings: warningCount });
   return diagnostics;
 }
 
@@ -742,6 +926,7 @@ function refreshDocument(document, context) {
   }
   if (!isDelimited) {
     context.diagnostics.delete(document.uri);
+    context.lintCounts?.delete(document.uri.toString());
     if (vscode.window.activeTextEditor?.document.uri.toString() === document.uri.toString()) {
       updateStatus(context);
     }
@@ -788,15 +973,19 @@ function updateStatus(context) {
     return;
   }
   const diagnostics = context.diagnostics.get(editor.document.uri) || [];
-  const errors = diagnostics.filter(item => item.severity === vscode.DiagnosticSeverity.Error).length;
-  const warnings = diagnostics.length - errors;
-  const isValid = diagnostics.length === 0;
+  const counts = context.lintCounts?.get(editor.document.uri.toString());
+  const errors = counts ? counts.errors : diagnostics.filter(item => item.severity === vscode.DiagnosticSeverity.Error).length;
+  const warnings = counts ? counts.warnings : diagnostics.length - errors;
+  const total = errors + warnings;
+  const isValid = total === 0;
   const topIssue = diagnostics.find(item => item.severity === vscode.DiagnosticSeverity.Error) || diagnostics[0];
   const diagnosticDetails = diagnostics.slice(0, 5).map(diagnostic =>
     `Line ${diagnostic.range.start.line + 1}: ${diagnostic.message}`
   );
-  if (diagnostics.length > diagnosticDetails.length) {
-    diagnosticDetails.push(`And ${diagnostics.length - diagnosticDetails.length} more; click to view all.`);
+  if (total > diagnosticDetails.length) {
+    diagnosticDetails.push(total > diagnostics.length
+      ? `And ${(total - diagnosticDetails.length).toLocaleString()} more; click to view the first ${diagnostics.length.toLocaleString()}.`
+      : `And ${total - diagnosticDetails.length} more; click to view all.`);
   }
   context.statusBar.text = topIssue
     ? `$(circle-filled) CSV: ${formatStatusBarIssue(`Line ${topIssue.range.start.line + 1}: ${topIssue.message}`)}`
@@ -806,7 +995,7 @@ function updateStatus(context) {
     : new vscode.ThemeColor('testing.iconFailed');
   context.statusBar.tooltip = isValid
     ? 'No CSV lint issues. Click to refresh lint.'
-    : `${diagnosticDetails.join('\n')}\n${errors} error${errors === 1 ? '' : 's'} and ${warnings} warning${warnings === 1 ? '' : 's'}. Click to refresh lint.`;
+    : `${diagnosticDetails.join('\n')}\n${errors.toLocaleString()} error${errors === 1 ? '' : 's'} and ${warnings.toLocaleString()} warning${warnings === 1 ? '' : 's'}. Click to refresh lint.`;
   context.statusBar.command = 'anyacsv.showLint';
   context.statusBar.show();
 }
@@ -972,7 +1161,12 @@ async function showLint(context, resource) {
     description: diagnostic.severity === vscode.DiagnosticSeverity.Error ? 'Error' : 'Warning',
     diagnostic
   }));
-  const selected = await vscode.window.showQuickPick(choices, { placeHolder: 'AnyaCSV lint issues' });
+  const counts = context.lintCounts?.get(editor.document.uri.toString());
+  const total = counts ? counts.errors + counts.warnings : diagnostics.length;
+  const placeHolder = total > diagnostics.length
+    ? `AnyaCSV lint issues (showing the first ${diagnostics.length.toLocaleString()} of ${total.toLocaleString()})`
+    : 'AnyaCSV lint issues';
+  const selected = await vscode.window.showQuickPick(choices, { placeHolder });
   if (selected) {
     editor.selection = new vscode.Selection(selected.diagnostic.range.start, selected.diagnostic.range.end);
     editor.revealRange(selected.diagnostic.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
@@ -1858,6 +2052,53 @@ async function showTablePreview(context, resource) {
   if (panel.active) await vscode.commands.executeCommand('workbench.action.keepEditor');
 }
 
+// Files enabled with an AnyaCSV command are remembered across sessions. The list keeps the
+// most recently used files and drops the oldest past this size, so it cannot grow forever.
+const MAX_REMEMBERED_DOCUMENTS = 1000;
+
+async function rememberEnabledDocument(uri, extensionContext, hostContext) {
+  const enabled = extensionContext.enabledDocuments;
+  enabled.delete(uri);
+  enabled.add(uri);
+  for (const oldest of enabled) {
+    if (enabled.size <= MAX_REMEMBERED_DOCUMENTS) break;
+    enabled.delete(oldest);
+  }
+  await hostContext.globalState.update('enabledDocuments', [...enabled]);
+}
+
+// Why AnyaCSV still treats a document as delimited after its per-file settings are cleared.
+function remainingCsvReason(document, context) {
+  if (LANGUAGE_IDS.has(document.languageId)) return `its language mode is ${document.languageId}`;
+  const extension = path.extname(document.uri.fsPath || document.uri.path || '').toLowerCase();
+  if (document.uri.scheme === 'file' && FILE_EXTENSIONS.has(extension)) return `it has a ${extension} extension`;
+  if (configuredDelimiter(document, context) !== 'auto') return 'the anyacsv.delimiter setting is set';
+  if (isCsvDocument(document, context)) return 'its content looks delimited (anyacsv.autoDetect)';
+  return undefined;
+}
+
+async function disableDocument(document, extensionContext, hostContext) {
+  const uri = document.uri.toString();
+  extensionContext.enabledDocuments.delete(uri);
+  await hostContext.globalState.update('enabledDocuments', [...extensionContext.enabledDocuments]);
+  await extensionContext.workspaceState.update(`delimiter:${uri}`, undefined);
+  extensionContext.previewDelimiterVersion += 1;
+  extensionContext.parseCache.delete(uri);
+  refreshDocument(document, extensionContext);
+  extensionContext.semanticTokensChangeEmitter.fire();
+  vscode.window.visibleTextEditors
+    .filter(editor => editor.document.uri.toString() === uri)
+    .forEach(editor => updateDecorations(editor, extensionContext));
+  updateStatus(extensionContext);
+  const name = path.basename(document.uri.fsPath || document.uri.path || '') || uri;
+  const reason = remainingCsvReason(document, extensionContext);
+  if (reason) {
+    vscode.window.showInformationMessage(`Cleared AnyaCSV's settings for ${name}, but it is still treated as delimited because ${reason}.`);
+  } else {
+    vscode.window.showInformationMessage(`AnyaCSV disabled for ${name}.`);
+  }
+}
+
 async function applyDocumentDelimiter(document, delimiter, extensionContext, hostContext) {
   const normalized = delimiter === '\\t' ? '\t' : delimiter;
   if (!normalized) {
@@ -1869,8 +2110,7 @@ async function applyDocumentDelimiter(document, delimiter, extensionContext, hos
     return false;
   }
   const uri = document.uri.toString();
-  extensionContext.enabledDocuments.add(uri);
-  await hostContext.globalState.update('enabledDocuments', [...extensionContext.enabledDocuments]);
+  await rememberEnabledDocument(uri, extensionContext, hostContext);
   await extensionContext.workspaceState.update(`delimiter:${uri}`, normalized);
   extensionContext.previewDelimiterVersion += 1;
   extensionContext.parseCache.delete(uri);
@@ -1923,6 +2163,8 @@ function activate(context) {
     hostSubscriptions: context.subscriptions,
     enabledDocuments: new Set(context.globalState.get('enabledDocuments', [])),
     parseCache: new Map(),
+    pendingEdits: new Map(),
+    lintCounts: new Map(),
     timers: new Map(),
     previewPanels: new Map(),
     largePreviewModels: new Map(),
@@ -1972,11 +2214,16 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('anyacsv.enableForCurrentFile', async () => {
     const document = vscode.window.activeTextEditor?.document;
     if (!document) return;
-    extensionContext.enabledDocuments.add(document.uri.toString());
-    await context.globalState.update('enabledDocuments', [...extensionContext.enabledDocuments]);
+    await rememberEnabledDocument(document.uri.toString(), extensionContext, context);
     refreshDocument(document, extensionContext);
     updateDecorations(vscode.window.activeTextEditor, extensionContext);
     vscode.window.showInformationMessage(`AnyaCSV enabled for ${path.basename(document.uri.fsPath) || document.uri.toString()}.`);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('anyacsv.disableForCurrentFile', async () => {
+    const document = vscode.window.activeTextEditor?.document;
+    if (!document) return;
+    await disableDocument(document, extensionContext, context);
   }));
 
   context.subscriptions.push(vscode.commands.registerCommand('anyacsv.setDelimiter', async () => {
@@ -2006,8 +2253,7 @@ function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand('anyacsv.autoDetectDelimiter', async () => {
     const document = vscode.window.activeTextEditor?.document;
     if (!document) return;
-    extensionContext.enabledDocuments.add(document.uri.toString());
-    await context.globalState.update('enabledDocuments', [...extensionContext.enabledDocuments]);
+    await rememberEnabledDocument(document.uri.toString(), extensionContext, context);
     await extensionContext.workspaceState.update(`delimiter:${document.uri.toString()}`, 'auto');
     extensionContext.previewDelimiterVersion += 1;
     extensionContext.parseCache.delete(document.uri.toString());
@@ -2029,10 +2275,13 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(event => {
     const uri = event.document.uri.toString();
+    if (event.contentChanges.length === 0) return;
+    // Keep the cached parse: the next parse re-reads only the edited rows (see reparseDelimited).
+    recordDocumentEdit(extensionContext, event);
     const oldTimer = extensionContext.timers.get(uri);
     if (oldTimer) clearTimeout(oldTimer);
     extensionContext.timers.set(uri, setTimeout(() => {
-      extensionContext.parseCache.delete(uri);
+      extensionContext.timers.delete(uri);
       refreshDocument(event.document, extensionContext);
       if (!extensionContext.largePreviewModels.has(uri)) refreshTablePreview(event.document, extensionContext);
       updateVisibleDecorations(event.document, extensionContext);
@@ -2043,6 +2292,8 @@ function activate(context) {
     clearTimeout(extensionContext.timers.get(uri));
     extensionContext.timers.delete(uri);
     extensionContext.parseCache.delete(uri);
+    extensionContext.pendingEdits.delete(uri);
+    extensionContext.lintCounts.delete(uri);
     diagnostics.delete(document.uri);
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
@@ -2105,4 +2356,4 @@ function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, parseDelimited, detectDelimiter, findCell, getFilteredTablePreviewRows, buildLargeCsvTablePreview, refreshTablePreview, updateDecorations, provideDynamicCsvSemanticTokens };
+module.exports = { activate, deactivate, parseDelimited, reparseDelimited, getParsed, recordDocumentEdit, lintDocument, rememberEnabledDocument, disableDocument, MAX_LINT_DIAGNOSTICS, MAX_REMEMBERED_DOCUMENTS, detectDelimiter, findCell, getFilteredTablePreviewRows, buildLargeCsvTablePreview, refreshTablePreview, updateDecorations, provideDynamicCsvSemanticTokens };
